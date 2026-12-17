@@ -29,7 +29,7 @@ The first source that yields 6–8 digits wins:
 2. A tool-specific command: `$OTP_RUN_CMD_NPM` (argv0 `npm`, `npx`, `pnpm` or
    `yarn`) or `$OTP_RUN_CMD_HEX` (argv0 `mix`).
 3. **Phase 1 (default):** a macOS dialog asks you for the code. It gives up
-   after `--timeout` seconds (default 120) and re-asks if the input isn't 6–8
+   after `--timeout` seconds (default 300) and re-asks if the input isn't 6–8
    digits.
 4. If you cancel the dialog, type the code in the terminal yourself. Without
    a terminal (CI, agents), `otp-run` interrupts the command instead of

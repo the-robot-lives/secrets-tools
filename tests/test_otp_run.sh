@@ -45,6 +45,11 @@ check "idle timeout: silent child interrupted, no hang" '[ $rc -ne 0 ] && grep -
 out=$(OTP_RUN_CMD='echo 123456' "$OTP" --no-dialog --prompt 'Enter OTP:?' -- $F/fake-npm </dev/null 2>&1); rc=$?
 check "valid custom --prompt still answers" '[ $rc -eq 0 ] && grep -q "ok len=6" <<<"$out"'
 
+start=$(date +%s)
+out=$("$OTP" --no-dialog -- $F/fake-beam </dev/null 2>&1); rc=$?
+dur=$(( $(date +%s) - start ))
+check "child ignoring ^C is SIGTERMed (no hang, <30s)" '[ $rc -ne 0 ] && [ $dur -lt 30 ] && grep -q SIGTERM <<<"$out"'
+
 "$OTP" -- false; check "exit status passes through" '[ $? -eq 1 ]'
 "$OTP" -- no-such-cmd-xyz 2>/dev/null; check "missing command -> 127" '[ $? -eq 127 ]'
 exit $fail
