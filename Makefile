@@ -56,6 +56,8 @@ install-lib:
 # Install legacy shell scripts
 install-legacy: install-lib
 	@mkdir -p $(INSTALL_DIR)
+	# otp-run is Python 3, stdlib only (no third-party packages) — it needs
+	# python3 on PATH; it stays in this install loop with the shell scripts.
 	@for f in hydrate-envrc infisical-populate-secrets infisical-bootstrap infisical-fetch-secrets infisical-rebuild export-infisical-secrets infisical-view-dc infisical-find-dc-line infisical-verify infisical-set-secret infisical-audit otp-run; do \
 		install -m 755 "bin/$$f" "$(INSTALL_DIR)/$$f"; \
 		echo "✓ Installed $$f"; \

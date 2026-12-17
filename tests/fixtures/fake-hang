@@ -1,0 +1,5 @@
+#!/bin/bash
+# Waits forever on a non-OTP prompt: our stdin is at EOF but the pty never
+# closes, so the child's read blocks — otp-run's idle timeout must break it.
+read -p "name: " n
+echo "got=$n"
