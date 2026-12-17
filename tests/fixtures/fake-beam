@@ -1,0 +1,5 @@
+#!/bin/bash
+# Ignores ^C like the BEAM (which parks in its BREAK menu) — only a signal ends it.
+trap '' INT
+read -p "Enter OTP code: " c
+sleep 1000

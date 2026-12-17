@@ -55,6 +55,7 @@ DEFAULT_PROMPTS = [
 CODE_RE = re.compile(r"^[0-9]{6,8}$", re.ASCII)
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-_]")
 MAX_ATTEMPTS = 3
+KILL_GRACE = 5.0      # seconds between ^C, SIGTERM and SIGKILL
 DEFAULT_IDLE_TIMEOUT = 600
 
 
@@ -103,6 +104,8 @@ def dialog_code(title: str, message: str, timeout_s: int,
         return None
     script = (
         "on run argv\n"
+        "activate\n"
+        "beep\n"
         'display dialog (item 2 of argv) default answer "" '
         "with title (item 1 of argv) with icon caution "
         'buttons {"Cancel", "Submit"} default button "Submit" '
@@ -137,6 +140,10 @@ class Runner:
         self.tail = ""            # ANSI-stripped output since the last newline
         self.armed = True         # False right after we answer, until new output lines
         self.attempts = 0
+        self.pid = 0
+        self.kill_at: float | None = None
+        self.kill_stage = 0
+        self.exit_status: int | None = None
         self.mask = b""           # code we just typed; hidden from the echoed output
         self.pending = b""        # output held back while a split echo could complete
         self.echo_off = False     # True while we have cleared ECHO on the pty
@@ -161,6 +168,7 @@ class Runner:
         lead = ("The previous code was rejected.\n\n" if self.attempts else "")
         msg = (f"{lead}{cmd_s}\n\nis asking:\n“{prompt_line.strip()}”\n\n"
                "Enter the 6-8 digit code from your authenticator:")
+        log(f"waiting for your code in the macOS dialog (up to {self.args.timeout}s)…")
         return dialog_code("otp-run — one-time password", msg, self.args.timeout)
 
     # -- prompt detection ------------------------------------------------
@@ -218,6 +226,31 @@ class Runner:
                 pass
         self.pending = b""
 
+    # -- interrupt with escalation ----------------------------------------
+    def interrupt(self, master: int, why: str) -> None:
+        """^C the child; if it is still running KILL_GRACE s later, SIGTERM its
+        process group, then SIGKILL. (^C alone leaves e.g. the BEAM parked in
+        its BREAK menu, waiting on a terminal that isn't there.)"""
+        log(why)
+        self.write_master(master, b"\x03")
+        if self.kill_at is None:
+            self.kill_at = time.monotonic() + KILL_GRACE
+
+    def escalate(self) -> None:
+        if self.kill_at is None or time.monotonic() < self.kill_at:
+            return
+        sig = signal.SIGTERM if self.kill_stage == 0 else signal.SIGKILL
+        log(f"command still running — sending {sig.name}")
+        try:
+            os.killpg(self.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            try:
+                os.kill(self.pid, sig)
+            except ProcessLookupError:
+                pass
+        self.kill_stage += 1
+        self.kill_at = (time.monotonic() + KILL_GRACE) if self.kill_stage < 2 else None
+
     # -- pty master writes / echo control ---------------------------------
     def write_master(self, master: int, data: bytes) -> bool:
         """Write to the pty master; the child may have exited. False = gone."""
@@ -254,6 +287,7 @@ class Runner:
     # -- main loop -------------------------------------------------------
     def run(self) -> int:
         pid, master = pty.fork()
+        self.pid = pid
         if pid == 0:
             try:
                 os.execvp(self.argv[0], self.argv)
@@ -323,35 +357,54 @@ class Runner:
                             stdin_open = False   # child gone
                     else:
                         stdin_open = False
+                self.escalate()
                 if idle_timeout is not None and not stdin_open:
                     now = time.monotonic()
                     if not idle_signalled and now - last_output >= idle_timeout:
-                        log(f"no output for {int(idle_timeout)}s with stdin at "
-                            "EOF — interrupting")
-                        self.write_master(master, b"\x03")
+                        self.interrupt(master, f"no output for {int(idle_timeout)}s "
+                                       "with stdin at EOF — interrupting")
                         idle_signalled = True
                         last_output = now
                     elif idle_signalled and now - last_output >= idle_timeout:
                         log("still no output after interrupt — giving up")
                         self.flush_pending()
+                        if self.kill_at is None and self.kill_stage < 2:
+                            self.kill_at = time.monotonic()
+                        while self.kill_stage < 2 and not self.child_exited():
+                            self.escalate()
+                            time.sleep(0.2)
                         break
         finally:
             self.restore_echo(master)
             self.flush_pending()
             if is_tty and old_attrs is not None:
                 termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, old_attrs)
-        _, status = os.waitpid(pid, 0)
+        if self.exit_status is not None:
+            status = self.exit_status
+        else:
+            _, status = os.waitpid(pid, 0)
         if os.WIFSIGNALED(status):
             return 128 + os.WTERMSIG(status)
         return os.WEXITSTATUS(status)
+
+    def child_exited(self) -> bool:
+        if self.exit_status is not None:
+            return True
+        try:
+            done, status = os.waitpid(self.pid, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if done:
+            self.exit_status = status
+            return True
+        return False
 
     def answer(self, master, prompt, is_tty, stdin_fd, old_attrs) -> None:
         self.armed = False
         if self.attempts >= MAX_ATTEMPTS:
             log(f"{MAX_ATTEMPTS} codes already sent; type it yourself")
             if not is_tty:
-                log("no terminal to type a code into — interrupting")
-                self.write_master(master, b"\x03")
+                self.interrupt(master, "no terminal to type a code into — interrupting")
             return
         # Restore the terminal while the dialog is up so ^C behaves normally.
         if is_tty and old_attrs is not None:
@@ -363,8 +416,8 @@ class Runner:
                 tty.setraw(stdin_fd)
         if code is None:
             if not is_tty:
-                log("no code and no terminal to type one into — interrupting")
-                self.write_master(master, b"\x03")
+                self.interrupt(master, "no code and no terminal to type one into "
+                                       "— interrupting")
             else:
                 log("no code supplied — type it here")
             return
@@ -387,8 +440,8 @@ def main() -> int:
                     help="prompt regex (case-insensitive, repeatable; replaces the defaults)")
     ap.add_argument("--no-dialog", action="store_true",
                     help="never show the macOS dialog")
-    ap.add_argument("--timeout", type=int, default=120,
-                    help="seconds before the dialog gives up (default 120)")
+    ap.add_argument("--timeout", type=int, default=300,
+                    help="seconds before the dialog gives up (default 300)")
     ap.add_argument("--idle-timeout", type=int, default=None, metavar="SECONDS",
                     help="without a tty: interrupt the child after this many seconds "
                          "with no output while stdin is at EOF "
