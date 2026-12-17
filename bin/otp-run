@@ -92,6 +92,34 @@ def run_code_cmd(cmd: str) -> str | None:
     return None
 
 
+DIALOG_CALL = (
+    'display dialog (item 2 of argv) default answer "" '
+    "with title (item 1 of argv) with icon caution "
+    'buttons {"Cancel", "Submit"} default button "Submit" '
+    "giving up after TIMEOUT_S"
+)
+
+
+def dialog_script(timeout_s: int, dialog_expr: str | None = None) -> str:
+    """AppleScript for the code dialog.
+
+    The dialog's reply MUST be stored in a variable: after an `if` statement
+    AppleScript's implicit `result` is undefined (error -2753), so reading
+    `text returned of result` there threw and every submitted code was lost.
+    dialog_expr replaces the dialog call (tests pass a literal reply record).
+    """
+    expr = dialog_expr or DIALOG_CALL.replace("TIMEOUT_S", str(int(timeout_s)))
+    return (
+        "on run argv\n"
+        "activate\n"
+        "beep\n"
+        f"set reply to {expr}\n"
+        'if gave up of reply then return ""\n'
+        "return text returned of reply\n"
+        "end run"
+    )
+
+
 def dialog_code(title: str, message: str, timeout_s: int,
                 retry: bool = True) -> str | None:
     """Phase 1: ask the human. None = cancelled / timed out / failed / not macOS.
@@ -102,18 +130,7 @@ def dialog_code(title: str, message: str, timeout_s: int,
     """
     if sys.platform != "darwin":
         return None
-    script = (
-        "on run argv\n"
-        "activate\n"
-        "beep\n"
-        'display dialog (item 2 of argv) default answer "" '
-        "with title (item 1 of argv) with icon caution "
-        'buttons {"Cancel", "Submit"} default button "Submit" '
-        f"giving up after {int(timeout_s)}\n"
-        'if gave up of result then return ""\n'
-        "return text returned of result\n"
-        "end run"
-    )
+    script = dialog_script(timeout_s)
     while True:
         try:
             out = subprocess.run(["osascript", "-e", script, title, message],
