@@ -2,6 +2,7 @@
 
 ## 2026-12-18
 
+- feat(otp-run): npm web-auth in one step — login URL opened in the browser, notification, 15-min idle allowance while approval is pending, `--no-open`; `--debug` / `OTP_RUN_DEBUG=1` hand-off tracing with a confirmation dialog (#20); publishing runbook in docs/otp-run.md (#21)
 - fix(otp-run): Hex 2.7's same-line `Invalid OTP code. Please try again:` retry prompt is now detected (re-arm on first output after an answer; was missed until the idle timeout); fixture `fake-hex-otp` (#18) → stage (#19)
 - fix(otp-run): dialog dropped every submitted code — AppleScript `result` is undefined after an `if` (-2753); reply now stored in a variable, script built by `dialog_script()` with literal-record + compile tests (#16) → stage (#17)
 - fix(otp-run): dialog activates + beeps and logs while waiting (default timeout 300s); no-terminal interrupt escalates ^C → SIGTERM → SIGKILL so a BEAM parked in its BREAK menu can't hang a publish
