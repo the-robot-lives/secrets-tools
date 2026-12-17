@@ -88,8 +88,10 @@ PY2
   check "real dialog script builds + compiles" 'grep -q "giving up after 42" <<<"$real" && osacompile -o /tmp/otp-run-dialog-$$.scpt -e "$real" 2>/dev/null'
   rm -f /tmp/otp-run-dialog-$$.scpt
   out=$(osascript -e "$(dialog_script '{gave up:false, text returned:"111222", button returned:"Submit"}')" t m 2>&1)
-  check "dialog script returns submitted text" '[ "$out" = 111222 ]'
+  want=$(printf 'Submit\tfalse\t111222')
+  check "dialog script returns button, gave-up and text" '[ "$out" = "$want" ]'
   out=$(osascript -e "$(dialog_script '{gave up:true, text returned:"", button returned:""}')" t m 2>&1)
-  check "dialog script returns empty on give-up" '[ -z "$out" ]'
+  want=$(printf '\ttrue\t')
+  check "dialog script reports give-up" '[ "$out" = "$want" ]'
 fi
 exit $fail
