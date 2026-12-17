@@ -53,6 +53,15 @@ check "child ignoring ^C is SIGTERMed (no hang, <30s)" '[ $rc -ne 0 ] && [ $dur 
 "$OTP" -- false; check "exit status passes through" '[ $? -eq 1 ]'
 "$OTP" -- no-such-cmd-xyz 2>/dev/null; check "missing command -> 127" '[ $? -eq 127 ]'
 
+# Hex 2.7 retry prompt arrives on the same line as the rejected code: it must
+# be detected at once (regression: it went unseen until the idle timeout).
+# Retries go to the dialog by design, so with --no-dialog the detected retry
+# prompt ends in an immediate interrupt, well before the 20s idle timeout.
+start=$(date +%s)
+out=$("$OTP" --no-dialog --idle-timeout 20 --otp-cmd 'echo 111111' -- $F/fake-hex-otp </dev/null 2>&1); rc=$?
+dur=$(( $(date +%s) - start ))
+check "same-line retry prompt detected at once (hex 2.7)" '[ $rc -ne 0 ] && [ $dur -lt 10 ] && grep -q "no code and no terminal" <<<"$out" && ! grep -q "no output for" <<<"$out"'
+
 # Dialog script returns the submitted text (regression: reading `result` after
 # an `if` raised -2753, so every submitted code was dropped). The dialog call is
 # swapped for a literal reply record, so no window opens. macOS only.
