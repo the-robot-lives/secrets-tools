@@ -1,5 +1,9 @@
 # Changelog — utilities/k8/secret-utils
 
+## 2026-12-17
+
+- feat: `otp-run` — pty wrapper that answers OTP prompts for `mix hex.publish` / `npm publish` via a macOS dialog (phase 1) or a code command hook (`--otp-cmd`, `OTP_RUN_CMD[_NPM|_HEX]`, phase 2); code masked in output; `docs/otp-run.md` + `tests/test_otp_run.sh`
+
 ## 2026-10-28
 
 - docs: add AGENT-README.md (agent orientation)

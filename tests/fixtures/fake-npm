@@ -1,0 +1,5 @@
+#!/bin/bash
+echo "npm notice Publishing to https://registry.npmjs.org/"
+echo "This operation requires a one-time password from your authenticator."
+read -p "Enter OTP: " c
+[ "$c" = "123456" ] && echo "ok len=${#c}" || { echo "bad"; exit 3; }

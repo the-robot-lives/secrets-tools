@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""otp-run — run a command under a pty and answer its one-time-password prompt.
+
+    otp-run [options] -- <command> [args...]
+
+    otp-run -- mix hex.publish
+    otp-run -- npm publish --access public
+
+The command runs interactively, exactly as if you ran it yourself: every other
+prompt (Hex's local password, "Proceed? [Yn]", npm's browser login) passes
+straight through to your terminal. When the command's output ends in a
+one-time-password prompt, otp-run fetches a code and types it in for you.
+
+Where the code comes from (first that yields 6-8 digits wins):
+  1. --otp-cmd CMD (repeatable), then $OTP_RUN_CMD
+  2. a tool-specific command: $OTP_RUN_CMD_NPM for npm/npx/pnpm/yarn,
+     $OTP_RUN_CMD_HEX for mix
+  3. a macOS dialog asking you for the code (phase 1 default)
+  4. if you cancel the dialog: type the code into the terminal yourself
+
+A code command prints the code on stdout, for example:
+  OTP_RUN_CMD_NPM='op item get npmjs --otp'              # 1Password (Touch ID)
+  OTP_RUN_CMD_HEX='ykman oath accounts code -s hex.pm'   # YubiKey (touch)
+
+The code is never printed or logged. Exit status is the command's.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import os
+import pty
+import re
+import select
+import shlex
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+# A prompt is the *unterminated* last line of output (the command is waiting
+# on it), so informational lines such as "2FA is enabled" never trigger.
+DEFAULT_PROMPTS = [
+    r"enter otp\s*:?",                                   # npm
+    r"one[- ]time (password|passcode|code)[^\n]*[:?]",   # npm / generic
+    r"two[- ]factor (authentication )?code[^\n]*[:?]",   # hex
+    r"(authentication|verification|2fa|totp|otp) code[^\n]*[:?]",
+]
+CODE_RE = re.compile(r"^\d{6,8}$")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-_]")
+MAX_ATTEMPTS = 3
+
+
+def log(msg: str) -> None:
+    sys.stderr.write(f"\r\n[otp-run] {msg}\r\n")
+    sys.stderr.flush()
+
+
+def tool_env_var(argv: list[str]) -> str | None:
+    exe = os.path.basename(argv[0]) if argv else ""
+    if exe in ("npm", "npx", "pnpm", "yarn"):
+        return "OTP_RUN_CMD_NPM"
+    if exe in ("mix", "hex"):
+        return "OTP_RUN_CMD_HEX"
+    return None
+
+
+def run_code_cmd(cmd: str) -> str | None:
+    try:
+        out = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                             timeout=60, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        log("code command timed out")
+        return None
+    code = out.stdout.strip().replace(" ", "")
+    if out.returncode == 0 and CODE_RE.match(code):
+        return code
+    log(f"code command gave no usable code (exit {out.returncode})")
+    return None
+
+
+def applescript_str(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def dialog_code(title: str, message: str, timeout_s: int) -> str | None:
+    """Phase 1: ask the human. None = cancelled / timed out / not on macOS."""
+    if sys.platform != "darwin":
+        return None
+    script = (
+        f"display dialog {applescript_str(message)} default answer \"\" "
+        f"with title {applescript_str(title)} with icon caution "
+        f"buttons {{\"Cancel\", \"Submit\"}} default button \"Submit\" "
+        f"giving up after {int(timeout_s)}\n"
+        "if gave up of result then return \"\"\n"
+        "return text returned of result"
+    )
+    while True:
+        try:
+            out = subprocess.run(["osascript", "-e", script], capture_output=True,
+                                 text=True, timeout=timeout_s + 15,
+                                 stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return None
+        if out.returncode != 0:          # Cancel button → error -128
+            return None
+        code = out.stdout.strip().replace(" ", "")
+        if not code:
+            return None
+        if CODE_RE.match(code):
+            return code
+        message = "That was not a 6-8 digit code. Try again:\n\n" + message
+
+
+class Runner:
+    def __init__(self, argv: list[str], args: argparse.Namespace):
+        self.argv = argv
+        self.args = args
+        self.prompts = [re.compile(p, re.I) for p in (args.prompt or DEFAULT_PROMPTS)]
+        self.tail = ""            # ANSI-stripped output since the last newline
+        self.armed = True         # False right after we answer, until new output lines
+        self.attempts = 0
+        self.mask = b""           # code we just typed; hidden from the echoed output
+        self.code_cmds = list(args.otp_cmd or [])
+        if os.environ.get("OTP_RUN_CMD"):
+            self.code_cmds.append(os.environ["OTP_RUN_CMD"])
+        tv = tool_env_var(argv)
+        if tv and os.environ.get(tv):
+            self.code_cmds.append(os.environ[tv])
+
+    # -- code sourcing ---------------------------------------------------
+    def get_code(self, prompt_line: str) -> str | None:
+        if self.attempts == 0:
+            for cmd in self.code_cmds:
+                code = run_code_cmd(cmd)
+                if code:
+                    log("code obtained from code command")
+                    return code
+        if self.args.no_dialog:
+            return None
+        cmd_s = " ".join(shlex.quote(a) for a in self.argv)
+        lead = ("The previous code was rejected.\n\n" if self.attempts else "")
+        msg = (f"{lead}{cmd_s}\n\nis asking:\n“{prompt_line.strip()}”\n\n"
+               "Enter the 6-8 digit code from your authenticator:")
+        return dialog_code("otp-run — one-time password", msg, self.args.timeout)
+
+    # -- prompt detection ------------------------------------------------
+    def feed(self, data: bytes) -> str | None:
+        text = ANSI_RE.sub("", data.decode("utf-8", "replace")).replace("\r", "\n")
+        if "\n" in text:
+            self.tail = text.rsplit("\n", 1)[1]
+            self.armed = True
+        else:
+            self.tail += text
+        self.tail = self.tail[-400:]
+        if not self.armed:
+            return None
+        line = self.tail.rstrip()
+        if line and any(p.search(line) and line.endswith(p.search(line).group(0))
+                        for p in self.prompts):
+            return line
+        return None
+
+    # -- main loop -------------------------------------------------------
+    def run(self) -> int:
+        pid, master = pty.fork()
+        if pid == 0:
+            try:
+                os.execvp(self.argv[0], self.argv)
+            except OSError as e:
+                sys.stderr.write(f"otp-run: {self.argv[0]}: {e.strerror}\n")
+                os._exit(127)
+
+        stdin_fd = sys.stdin.fileno()
+        is_tty = os.isatty(stdin_fd)
+        old_attrs = termios.tcgetattr(stdin_fd) if is_tty else None
+
+        def sync_winsize(*_):
+            if is_tty:
+                try:
+                    ws = fcntl.ioctl(stdin_fd, termios.TIOCGWINSZ, b"\0" * 8)
+                    fcntl.ioctl(master, termios.TIOCSWINSZ, ws)
+                except OSError:
+                    pass
+
+        sync_winsize()
+        signal.signal(signal.SIGWINCH, sync_winsize)
+        if is_tty:
+            tty.setraw(stdin_fd)
+        stdin_open = True
+        try:
+            while True:
+                fds = [master] + ([stdin_fd] if stdin_open else [])
+                try:
+                    r, _, _ = select.select(fds, [], [], 0.5)
+                except InterruptedError:
+                    continue
+                if master in r:
+                    try:
+                        data = os.read(master, 4096)
+                    except OSError as e:
+                        if e.errno == errno.EIO:   # child closed the pty
+                            break
+                        raise
+                    if not data:
+                        break
+                    if self.mask and self.mask in data:
+                        data = data.replace(self.mask, b"*" * len(self.mask), 1)
+                        self.mask = b""
+                    os.write(sys.stdout.fileno(), data)
+                    prompt = self.feed(data)
+                    if prompt is not None:
+                        self.answer(master, prompt, is_tty, stdin_fd, old_attrs)
+                if stdin_open and stdin_fd in r:
+                    data = os.read(stdin_fd, 1024)
+                    if data:
+                        os.write(master, data)
+                    else:
+                        stdin_open = False
+        finally:
+            if is_tty and old_attrs is not None:
+                termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, old_attrs)
+        _, status = os.waitpid(pid, 0)
+        if os.WIFSIGNALED(status):
+            return 128 + os.WTERMSIG(status)
+        return os.WEXITSTATUS(status)
+
+    def answer(self, master, prompt, is_tty, stdin_fd, old_attrs) -> None:
+        self.armed = False
+        if self.attempts >= MAX_ATTEMPTS:
+            log(f"{MAX_ATTEMPTS} codes already sent; type it yourself")
+            return
+        # Restore the terminal while the dialog is up so ^C behaves normally.
+        if is_tty and old_attrs is not None:
+            termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, old_attrs)
+        try:
+            code = self.get_code(prompt)
+        finally:
+            if is_tty:
+                tty.setraw(stdin_fd)
+        if code is None:
+            if not is_tty:
+                log("no code and no terminal to type one into — interrupting")
+                os.write(master, b"\x03")
+            else:
+                log("no code supplied — type it here")
+            return
+        self.attempts += 1
+        self.mask = code.encode()
+        time.sleep(0.05)
+        os.write(master, code.encode() + b"\r")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="otp-run", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--otp-cmd", action="append", metavar="CMD",
+                    help="command whose stdout is the code (repeatable, tried in order)")
+    ap.add_argument("--prompt", action="append", metavar="REGEX",
+                    help="prompt regex (case-insensitive, repeatable; replaces the defaults)")
+    ap.add_argument("--no-dialog", action="store_true",
+                    help="never show the macOS dialog")
+    ap.add_argument("--timeout", type=int, default=120,
+                    help="seconds before the dialog gives up (default 120)")
+    ap.add_argument("--test-dialog", action="store_true",
+                    help="show the dialog once and report whether a code was entered")
+    ap.add_argument("command", nargs=argparse.REMAINDER)
+    args = ap.parse_args()
+
+    if args.test_dialog:
+        code = dialog_code("otp-run — test", "Test: enter any 6-digit number.", args.timeout)
+        print("dialog ok: code received" if code else "dialog: no code (cancelled/timeout)")
+        return 0 if code else 1
+
+    argv = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not argv:
+        ap.error("missing command (use: otp-run -- <command> ...)")
+    return Runner(argv, args).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
