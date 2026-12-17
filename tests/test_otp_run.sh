@@ -52,4 +52,35 @@ check "child ignoring ^C is SIGTERMed (no hang, <30s)" '[ $rc -ne 0 ] && [ $dur 
 
 "$OTP" -- false; check "exit status passes through" '[ $? -eq 1 ]'
 "$OTP" -- no-such-cmd-xyz 2>/dev/null; check "missing command -> 127" '[ $? -eq 127 ]'
+
+# Dialog script returns the submitted text (regression: reading `result` after
+# an `if` raised -2753, so every submitted code was dropped). The dialog call is
+# swapped for a literal reply record, so no window opens. macOS only.
+if [ "$(uname)" = Darwin ]; then
+  dialog_script() {
+    python3 - "$OTP" "$1" <<'PY'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("otprun", sys.argv[1])
+spec = importlib.util.spec_from_loader("otprun", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+s = m.dialog_script(5, sys.argv[2])
+print(s.replace("activate\n", "").replace("beep\n", ""))
+PY
+  }
+  # The real script (dialog call included) must build and compile.
+  real=$(python3 - "$OTP" <<'PY2'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("otprun", sys.argv[1])
+spec = importlib.util.spec_from_loader("otprun", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+print(m.dialog_script(42))
+PY2
+)
+  check "real dialog script builds + compiles" 'grep -q "giving up after 42" <<<"$real" && osacompile -o /tmp/otp-run-dialog-$$.scpt -e "$real" 2>/dev/null'
+  rm -f /tmp/otp-run-dialog-$$.scpt
+  out=$(osascript -e "$(dialog_script '{gave up:false, text returned:"111222", button returned:"Submit"}')" t m 2>&1)
+  check "dialog script returns submitted text" '[ "$out" = 111222 ]'
+  out=$(osascript -e "$(dialog_script '{gave up:true, text returned:"", button returned:""}')" t m 2>&1)
+  check "dialog script returns empty on give-up" '[ -z "$out" ]'
+fi
 exit $fail
