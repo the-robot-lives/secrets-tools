@@ -1,0 +1,5 @@
+#!/bin/bash
+read -p "Proceed? [Yn] " y; echo "proceed=$y"
+read -p "Two-factor authentication code: " c
+if [ "$c" != "654321" ]; then echo "** (Mix) invalid code"; read -p "Two-factor authentication code: " c; fi
+[ "$c" = "654321" ] && echo "published" || exit 4

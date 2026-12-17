@@ -21,6 +21,7 @@ test:
 	@bash tests/test_populate_safety.sh
 	@bash tests/test_github_schema.sh
 	@bash tests/test_github_writer.sh
+	@bash tests/test_otp_run.sh
 	@if command -v cargo >/dev/null 2>&1; then \
 		cd $(RUST_DIR) && cargo test is_redaction_sentinel -- --nocapture && cargo test dc_get_requires_reveal -- --nocapture; \
 	else \
@@ -55,7 +56,7 @@ install-lib:
 # Install legacy shell scripts
 install-legacy: install-lib
 	@mkdir -p $(INSTALL_DIR)
-	@for f in hydrate-envrc infisical-populate-secrets infisical-bootstrap infisical-fetch-secrets infisical-rebuild export-infisical-secrets infisical-view-dc infisical-find-dc-line infisical-verify infisical-set-secret infisical-audit; do \
+	@for f in hydrate-envrc infisical-populate-secrets infisical-bootstrap infisical-fetch-secrets infisical-rebuild export-infisical-secrets infisical-view-dc infisical-find-dc-line infisical-verify infisical-set-secret infisical-audit otp-run; do \
 		install -m 755 "bin/$$f" "$(INSTALL_DIR)/$$f"; \
 		echo "✓ Installed $$f"; \
 	done
