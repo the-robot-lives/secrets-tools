@@ -21,6 +21,24 @@ The code is never printed: the terminal's echo of it is replaced with
 as fallback, so a code echoed in split chunks is still masked. The exit
 status is the command's own.
 
+## Publishing runbook (agents: always publish through otp-run)
+
+Run publishes in the background and send the output to a log file. Don't pipe it through `tail`, which hides the prompts until the end.
+
+```bash
+# Hex: the code is asked for in a macOS dialog; a rejected code re-prompts (3 tries)
+otp-run --debug -- mix hex.publish --yes            > /tmp/hex.log 2>&1
+otp-run --debug -- mix hex.publish package --yes    > /tmp/hex.log 2>&1   # no ex_doc dep
+# npm: one step. Passkey accounts get a login URL, which otp-run opens in the
+# browser; it waits up to 15 min for approval. TOTP accounts get the dialog.
+otp-run --debug -- npm publish [--access public]    > /tmp/npm.log 2>&1
+```
+
+- `--debug` (or `OTP_RUN_DEBUG=1`) logs every hand-off. After a code is submitted, a second dialog shows the button and the exact text received.
+  That tells "value never received" apart from "value not passed on".
+- `--no-open` prints the npm login URL instead of opening it.
+- Up-front fallbacks: `HEX_OTP=<code> mix hex.publish --yes`, and `npm publish --otp <code>` (TOTP accounts only).
+
 ## Where the code comes from
 
 The first source that yields 6–8 digits wins:

@@ -1,0 +1,8 @@
+#!/bin/bash
+# Mirrors npm 11 on a web-auth (passkey) account: prints a login URL, waits
+# silently while the user approves in the browser, then finishes.
+printf 'npm notice Publishing to https://registry.npmjs.org/ with tag latest\n'
+printf 'Authenticate your account at:\nhttps://www.npmjs.com/auth/cli/0f1e2d3c-aaaa-bbbb-cccc-1234567890ab\n'
+printf 'Press ENTER to open in the browser...'
+sleep "${FAKE_WEBAUTH_WAIT:-3}"
+printf '\n+ fake-pkg@1.0.0\n'
