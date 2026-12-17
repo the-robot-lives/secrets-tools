@@ -114,10 +114,29 @@ def dialog_script(timeout_s: int, dialog_expr: str | None = None) -> str:
         "activate\n"
         "beep\n"
         f"set reply to {expr}\n"
-        'if gave up of reply then return ""\n'
-        "return text returned of reply\n"
+        'return (button returned of reply) & tab & (gave up of reply as text) '
+        '& tab & (text returned of reply)\n'
         "end run"
     )
+
+
+LAST_DIALOG: dict = {}   # what the last dialog returned (for --debug)
+
+
+def debug_confirm(lines: list[str]) -> None:
+    """--debug: a second, non-blocking dialog echoing what otp-run received."""
+    if sys.platform != "darwin":
+        return
+    script = ('on run argv\n'
+              'display dialog (item 1 of argv) with title "otp-run — received" '
+              'buttons {"OK"} default button "OK" giving up after 30\n'
+              'end run')
+    try:
+        subprocess.Popen(["osascript", "-e", script, "\n".join(lines)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
 
 
 def dialog_code(title: str, message: str, timeout_s: int,
@@ -137,11 +156,21 @@ def dialog_code(title: str, message: str, timeout_s: int,
                                  capture_output=True, text=True,
                                  timeout=timeout_s + 15,
                                  stdin=subprocess.DEVNULL)
-        except (subprocess.TimeoutExpired, OSError):
+        except (subprocess.TimeoutExpired, OSError) as e:
+            LAST_DIALOG.update(button="", gave_up=False, text="",
+                               error=f"osascript failed: {type(e).__name__}")
             return None          # osascript missing / launch failure / timeout
         if out.returncode != 0:  # Cancel button → error -128
+            cancelled = "-128" in out.stderr
+            LAST_DIALOG.update(button="Cancel" if cancelled else "", gave_up=False,
+                               text="", error="" if cancelled else
+                               f"osascript rc={out.returncode}: {out.stderr.strip()[:200]}")
             return None
-        code = normalize_code_text(out.stdout)
+        button, gave_up, text = (out.stdout.rstrip("\n").split("\t", 2) + ["", "", ""])[:3]
+        LAST_DIALOG.update(button=button, gave_up=(gave_up == "true"), text=text, error="")
+        if gave_up == "true":
+            return None
+        code = normalize_code_text(text)
         if code and CODE_RE.match(code):
             return code
         if not retry:
@@ -156,6 +185,7 @@ class Runner:
         self.prompts = [re.compile(p, re.I) for p in (args.prompt or DEFAULT_PROMPTS)]
         self.tail = ""            # ANSI-stripped output since the last newline
         self.armed = True         # False right after we answer, until new output lines
+        self.answered_at = None   # --debug: when the last code was written
         self.attempts = 0
         self.pid = 0
         self.kill_at: float | None = None
@@ -371,6 +401,10 @@ class Runner:
                     os.write(sys.stdout.fileno(), self.drain(data))
                     if self.echo_off and b"\n" in data:
                         self.restore_echo(master)  # child finished its next line
+                    if self.answered_at is not None:
+                        log(f"DEBUG step 4: command replied "
+                            f"{time.monotonic() - self.answered_at:.1f}s after the code")
+                        self.answered_at = None
                     prompt = self.feed(data)
                     if prompt is not None:
                         self.answer(master, prompt, is_tty, stdin_fd, old_attrs)
@@ -433,11 +467,14 @@ class Runner:
         # Restore the terminal while the dialog is up so ^C behaves normally.
         if is_tty and old_attrs is not None:
             termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, old_attrs)
+        LAST_DIALOG.clear()
         try:
             code = self.get_code(prompt)
         finally:
             if is_tty:
                 tty.setraw(stdin_fd)
+        if self.args.debug:
+            self.report_received(code)
         if code is None:
             if not is_tty:
                 self.interrupt(master, "no code and no terminal to type one into "
@@ -452,6 +489,32 @@ class Runner:
         if not self.write_master(master, code.encode() + b"\r"):
             self.mask = b""
             self.restore_echo(master)
+            if self.args.debug:
+                log("DEBUG step 3 FAILED: could not write the code to the command (it exited)")
+            return
+        if self.args.debug:
+            log(f"DEBUG step 3 ok: wrote {len(code)} digits + Enter to the command; "
+                "waiting for its reply…")
+            self.answered_at = time.monotonic()
+
+    def report_received(self, code: str | None) -> None:
+        d = LAST_DIALOG
+        if d:
+            how = ("timed out (no button)" if d.get("gave_up") else
+                   f"button: {d.get('button') or '?'}  (Enter = default button Submit)")
+            got = d.get("text", "")
+            lines = [f"Dialog returned — {how}",
+                     f"Text received: “{got}” ({len(got)} chars)"]
+            if d.get("error"):
+                lines.append(f"Error: {d['error']}")
+        else:
+            lines = ["No dialog was shown (code came from a code command)."]
+        lines.append("Accepted as a code — sending to the command now." if code else
+                     "NOT a usable 6-8 digit code — nothing sent.")
+        debug_confirm(lines)
+        masked = f"{len(code)} digits" if code else "none"
+        log("DEBUG step 2: " + " | ".join(lines[:-1]).replace(d.get("text", "") or "\0", "<text>")
+            + f" | usable code: {masked}")
 
 
 def main() -> int:
@@ -462,6 +525,10 @@ def main() -> int:
                     help="command whose stdout is the code (repeatable, tried in order)")
     ap.add_argument("--prompt", action="append", metavar="REGEX",
                     help="prompt regex (case-insensitive, repeatable; replaces the defaults)")
+    ap.add_argument("--debug", action="store_true",
+                    default=os.environ.get("OTP_RUN_DEBUG") == "1",
+                    help="log each hand-off step and show a second dialog echoing "
+                         "what was received (also OTP_RUN_DEBUG=1)")
     ap.add_argument("--no-dialog", action="store_true",
                     help="never show the macOS dialog")
     ap.add_argument("--timeout", type=int, default=300,
