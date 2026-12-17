@@ -1,5 +1,6 @@
-#!/usr/bin/env bash
-# otp-run: prompt detection, code injection, echo masking, retry/abort, exit codes.
+#!/bin/bash
+# otp-run: prompt detection, code injection, echo masking (incl. split echoes),
+# retry/abort, idle timeout without a tty, exit codes.
 # Uses --no-dialog + code commands so no macOS dialog ever appears.
 set -u
 cd "$(dirname "$0")"
@@ -21,6 +22,28 @@ check "rejected code + no terminal -> interrupt, no hang" '[ $rc -ne 0 ] && grep
 
 out=$(OTP_RUN_CMD='echo notacode' "$OTP" --no-dialog -- $F/fake-npm </dev/null 2>&1); rc=$?
 check "non-numeric code command output rejected" '[ $rc -ne 0 ] && grep -q "no usable code" <<<"$out"'
+
+# ANSI-coloured output from a code command must still validate.
+out=$(OTP_RUN_CMD="printf '\\033[32m123456\\033[0m\\t\\n'" "$OTP" --no-dialog -- $F/fake-npm </dev/null 2>&1); rc=$?
+check "ansi + whitespace around code command output stripped" '[ $rc -eq 0 ] && grep -q "ok len=6" <<<"$out"'
+
+# Full-width digits must be rejected (CODE_RE is ASCII-only).
+out=$(OTP_RUN_CMD="printf '１２３４５６'" "$OTP" --no-dialog -- $F/fake-npm </dev/null 2>&1); rc=$?
+check "full-width digits rejected" '[ $rc -ne 0 ] && grep -q "no usable code" <<<"$out"'
+
+# The code echoed by the child in two chunks (split across pty reads) must be
+# masked in stdout AND stderr.
+out=$(OTP_RUN_CMD='echo 123456' "$OTP" --no-dialog -- $F/fake-npm-split </dev/null 2>&1); rc=$?
+check "split echo: answered + masked in stdout and stderr" '[ $rc -eq 0 ] && grep -q "ok len=6" <<<"$out" && ! grep -q 123456 <<<"$out"'
+
+# Without a tty, a silent non-OTP prompt must not hang: --idle-timeout fires.
+out=$(OTP_RUN_CMD='echo 123456' "$OTP" --no-dialog --idle-timeout 2 -- $F/fake-hang </dev/null 2>&1); rc=$?
+check "idle timeout: silent child interrupted, no hang" '[ $rc -ne 0 ] && grep -q interrupting <<<"$out"'
+
+# A --prompt regex that matches the empty string is rejected at startup.
+"$OTP" --prompt '.*' -- true 2>/dev/null; check "empty-matching --prompt rejected (exit 2)" '[ $? -eq 2 ]'
+out=$(OTP_RUN_CMD='echo 123456' "$OTP" --no-dialog --prompt 'Enter OTP:?' -- $F/fake-npm </dev/null 2>&1); rc=$?
+check "valid custom --prompt still answers" '[ $rc -eq 0 ] && grep -q "ok len=6" <<<"$out"'
 
 "$OTP" -- false; check "exit status passes through" '[ $? -eq 1 ]'
 "$OTP" -- no-such-cmd-xyz 2>/dev/null; check "missing command -> 127" '[ $? -eq 127 ]'

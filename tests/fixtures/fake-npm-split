@@ -1,0 +1,11 @@
+#!/bin/bash
+# Child echoes the code it read back in two chunks (split across pty reads),
+# with a pause between them — masking must still hide both halves.
+echo "npm notice Publishing to https://registry.npmjs.org/"
+echo "This operation requires a one-time password from your authenticator."
+read -p "Enter OTP: " c
+printf '%s' "${c:0:3}"
+sleep 0.1
+printf '%s' "${c:3}"
+echo
+[ "$c" = "123456" ] && echo "ok len=${#c}" || { echo "bad"; exit 3; }

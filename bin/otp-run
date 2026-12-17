@@ -22,7 +22,9 @@ A code command prints the code on stdout, for example:
   OTP_RUN_CMD_NPM='op item get npmjs --otp'              # 1Password (Touch ID)
   OTP_RUN_CMD_HEX='ykman oath accounts code -s hex.pm'   # YubiKey (touch)
 
-The code is never printed or logged. Exit status is the command's.
+The code is never printed or logged. Exit status is the command's. Without a
+terminal (CI, agents), otp-run never hangs: it interrupts the command when no
+code is available and after --idle-timeout seconds of child silence.
 """
 
 from __future__ import annotations
@@ -36,7 +38,6 @@ import re
 import select
 import shlex
 import signal
-import struct
 import subprocess
 import sys
 import termios
@@ -51,14 +52,20 @@ DEFAULT_PROMPTS = [
     r"two[- ]factor (authentication )?code[^\n]*[:?]",   # hex
     r"(authentication|verification|2fa|totp|otp) code[^\n]*[:?]",
 ]
-CODE_RE = re.compile(r"^\d{6,8}$")
+CODE_RE = re.compile(r"^[0-9]{6,8}$", re.ASCII)
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-_]")
 MAX_ATTEMPTS = 3
+DEFAULT_IDLE_TIMEOUT = 600
 
 
 def log(msg: str) -> None:
     sys.stderr.write(f"\r\n[otp-run] {msg}\r\n")
     sys.stderr.flush()
+
+
+def normalize_code_text(text: str) -> str:
+    """Strip ANSI sequences and all whitespace before validating a code."""
+    return re.sub(r"\s+", "", ANSI_RE.sub("", text))
 
 
 def tool_env_var(argv: list[str]) -> str | None:
@@ -77,43 +84,48 @@ def run_code_cmd(cmd: str) -> str | None:
     except subprocess.TimeoutExpired:
         log("code command timed out")
         return None
-    code = out.stdout.strip().replace(" ", "")
+    code = normalize_code_text(out.stdout)
     if out.returncode == 0 and CODE_RE.match(code):
         return code
     log(f"code command gave no usable code (exit {out.returncode})")
     return None
 
 
-def applescript_str(s: str) -> str:
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+def dialog_code(title: str, message: str, timeout_s: int,
+                retry: bool = True) -> str | None:
+    """Phase 1: ask the human. None = cancelled / timed out / failed / not macOS.
 
-
-def dialog_code(title: str, message: str, timeout_s: int) -> str | None:
-    """Phase 1: ask the human. None = cancelled / timed out / not on macOS."""
+    The title and message are passed to osascript as argv (on run argv), so
+    their content is never interpreted as AppleScript. retry=True re-prompts
+    on invalid input; retry=False shows the dialog exactly once.
+    """
     if sys.platform != "darwin":
         return None
     script = (
-        f"display dialog {applescript_str(message)} default answer \"\" "
-        f"with title {applescript_str(title)} with icon caution "
-        f"buttons {{\"Cancel\", \"Submit\"}} default button \"Submit\" "
+        "on run argv\n"
+        'display dialog (item 2 of argv) default answer "" '
+        "with title (item 1 of argv) with icon caution "
+        'buttons {"Cancel", "Submit"} default button "Submit" '
         f"giving up after {int(timeout_s)}\n"
-        "if gave up of result then return \"\"\n"
-        "return text returned of result"
+        'if gave up of result then return ""\n'
+        "return text returned of result\n"
+        "end run"
     )
     while True:
         try:
-            out = subprocess.run(["osascript", "-e", script], capture_output=True,
-                                 text=True, timeout=timeout_s + 15,
+            out = subprocess.run(["osascript", "-e", script, title, message],
+                                 capture_output=True, text=True,
+                                 timeout=timeout_s + 15,
                                  stdin=subprocess.DEVNULL)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, OSError):
+            return None          # osascript missing / launch failure / timeout
+        if out.returncode != 0:  # Cancel button → error -128
             return None
-        if out.returncode != 0:          # Cancel button → error -128
-            return None
-        code = out.stdout.strip().replace(" ", "")
-        if not code:
-            return None
-        if CODE_RE.match(code):
+        code = normalize_code_text(out.stdout)
+        if code and CODE_RE.match(code):
             return code
+        if not retry:
+            return None
         message = "That was not a 6-8 digit code. Try again:\n\n" + message
 
 
@@ -126,6 +138,8 @@ class Runner:
         self.armed = True         # False right after we answer, until new output lines
         self.attempts = 0
         self.mask = b""           # code we just typed; hidden from the echoed output
+        self.pending = b""        # output held back while a split echo could complete
+        self.echo_off = False     # True while we have cleared ECHO on the pty
         self.code_cmds = list(args.otp_cmd or [])
         if os.environ.get("OTP_RUN_CMD"):
             self.code_cmds.append(os.environ["OTP_RUN_CMD"])
@@ -166,6 +180,77 @@ class Runner:
             return line
         return None
 
+    # -- pty output masking ----------------------------------------------
+    def drain(self, data: bytes) -> bytes:
+        """Emit child output to stdout with the code masked.
+
+        A split echo (the code arriving across several reads) is still
+        masked: while a mask is armed we hold back any trailing bytes that
+        could be its first fragment until the next read completes it.
+        """
+        self.pending += data
+        if self.mask and self.mask in self.pending:
+            self.pending = self.pending.replace(self.mask, b"*" * len(self.mask))
+        emit = b""
+        if self.mask:
+            hold = 0
+            for n in range(min(len(self.mask) - 1, len(self.pending)), 0, -1):
+                if self.pending.endswith(self.mask[:n]):
+                    hold = n
+                    break
+            if hold:
+                emit = self.pending[:-hold]
+                self.pending = self.pending[-hold:]
+                return emit
+        emit = self.pending
+        self.pending = b""
+        return emit
+
+    def flush_pending(self) -> None:
+        """Emit anything still held back (child exited mid-echo)."""
+        if self.mask and self.mask in self.pending:
+            self.pending = self.pending.replace(self.mask, b"*" * len(self.mask))
+            self.mask = b""
+        if self.pending:
+            try:
+                os.write(sys.stdout.fileno(), self.pending)
+            except OSError:
+                pass
+        self.pending = b""
+
+    # -- pty master writes / echo control ---------------------------------
+    def write_master(self, master: int, data: bytes) -> bool:
+        """Write to the pty master; the child may have exited. False = gone."""
+        try:
+            os.write(master, data)
+            return True
+        except OSError:
+            return False
+
+    def clear_echo(self, master: int) -> None:
+        """Turn off pty echo so the line discipline never shows the code.
+
+        If the platform refuses termios on the master fd, the holdback in
+        drain() still masks a split echo, so this is best-effort.
+        """
+        try:
+            attrs = termios.tcgetattr(master)
+            attrs[3] &= ~termios.ECHO
+            termios.tcsetattr(master, termios.TCSANOW, attrs)
+            self.echo_off = True
+        except OSError:
+            self.echo_off = False
+
+    def restore_echo(self, master: int) -> None:
+        if self.echo_off:
+            try:
+                attrs = termios.tcgetattr(master)
+                attrs[3] |= termios.ECHO
+                termios.tcsetattr(master, termios.TCSANOW, attrs)
+            except OSError:
+                pass
+            self.echo_off = False
+
     # -- main loop -------------------------------------------------------
     def run(self) -> int:
         pid, master = pty.fork()
@@ -179,6 +264,13 @@ class Runner:
         stdin_fd = sys.stdin.fileno()
         is_tty = os.isatty(stdin_fd)
         old_attrs = termios.tcgetattr(stdin_fd) if is_tty else None
+        raw_idle = self.args.idle_timeout
+        if raw_idle is None:
+            idle_timeout = None if is_tty else float(DEFAULT_IDLE_TIMEOUT)
+        elif raw_idle > 0:
+            idle_timeout = float(raw_idle)
+        else:
+            idle_timeout = None   # --idle-timeout 0 disables
 
         def sync_winsize(*_):
             if is_tty:
@@ -193,11 +285,17 @@ class Runner:
         if is_tty:
             tty.setraw(stdin_fd)
         stdin_open = True
+        last_output = time.monotonic()
+        idle_signalled = False
         try:
             while True:
                 fds = [master] + ([stdin_fd] if stdin_open else [])
+                timeout = 0.5
+                if idle_timeout is not None and not stdin_open:
+                    remaining = last_output + idle_timeout - time.monotonic()
+                    timeout = 0.0 if remaining <= 0 else min(0.5, remaining)
                 try:
-                    r, _, _ = select.select(fds, [], [], 0.5)
+                    r, _, _ = select.select(fds, [], [], timeout)
                 except InterruptedError:
                     continue
                 if master in r:
@@ -205,24 +303,41 @@ class Runner:
                         data = os.read(master, 4096)
                     except OSError as e:
                         if e.errno == errno.EIO:   # child closed the pty
+                            self.flush_pending()
                             break
                         raise
                     if not data:
+                        self.flush_pending()
                         break
-                    if self.mask and self.mask in data:
-                        data = data.replace(self.mask, b"*" * len(self.mask), 1)
-                        self.mask = b""
-                    os.write(sys.stdout.fileno(), data)
+                    last_output = time.monotonic()
+                    os.write(sys.stdout.fileno(), self.drain(data))
+                    if self.echo_off and b"\n" in data:
+                        self.restore_echo(master)  # child finished its next line
                     prompt = self.feed(data)
                     if prompt is not None:
                         self.answer(master, prompt, is_tty, stdin_fd, old_attrs)
                 if stdin_open and stdin_fd in r:
                     data = os.read(stdin_fd, 1024)
                     if data:
-                        os.write(master, data)
+                        if not self.write_master(master, data):
+                            stdin_open = False   # child gone
                     else:
                         stdin_open = False
+                if idle_timeout is not None and not stdin_open:
+                    now = time.monotonic()
+                    if not idle_signalled and now - last_output >= idle_timeout:
+                        log(f"no output for {int(idle_timeout)}s with stdin at "
+                            "EOF — interrupting")
+                        self.write_master(master, b"\x03")
+                        idle_signalled = True
+                        last_output = now
+                    elif idle_signalled and now - last_output >= idle_timeout:
+                        log("still no output after interrupt — giving up")
+                        self.flush_pending()
+                        break
         finally:
+            self.restore_echo(master)
+            self.flush_pending()
             if is_tty and old_attrs is not None:
                 termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, old_attrs)
         _, status = os.waitpid(pid, 0)
@@ -234,6 +349,9 @@ class Runner:
         self.armed = False
         if self.attempts >= MAX_ATTEMPTS:
             log(f"{MAX_ATTEMPTS} codes already sent; type it yourself")
+            if not is_tty:
+                log("no terminal to type a code into — interrupting")
+                self.write_master(master, b"\x03")
             return
         # Restore the terminal while the dialog is up so ^C behaves normally.
         if is_tty and old_attrs is not None:
@@ -246,14 +364,17 @@ class Runner:
         if code is None:
             if not is_tty:
                 log("no code and no terminal to type one into — interrupting")
-                os.write(master, b"\x03")
+                self.write_master(master, b"\x03")
             else:
                 log("no code supplied — type it here")
             return
         self.attempts += 1
         self.mask = code.encode()
+        self.clear_echo(master)
         time.sleep(0.05)
-        os.write(master, code.encode() + b"\r")
+        if not self.write_master(master, code.encode() + b"\r"):
+            self.mask = b""
+            self.restore_echo(master)
 
 
 def main() -> int:
@@ -268,13 +389,26 @@ def main() -> int:
                     help="never show the macOS dialog")
     ap.add_argument("--timeout", type=int, default=120,
                     help="seconds before the dialog gives up (default 120)")
+    ap.add_argument("--idle-timeout", type=int, default=None, metavar="SECONDS",
+                    help="without a tty: interrupt the child after this many seconds "
+                         "with no output while stdin is at EOF "
+                         "(default 600; 0 disables; disabled with a tty)")
     ap.add_argument("--test-dialog", action="store_true",
                     help="show the dialog once and report whether a code was entered")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     args = ap.parse_args()
 
+    for p in (args.prompt or []):
+        try:
+            compiled = re.compile(p, re.I)
+        except re.error as e:
+            ap.error(f"--prompt {p!r} is not a valid regex: {e}")
+        if compiled.match(""):
+            ap.error(f"--prompt {p!r} matches the empty string")
+
     if args.test_dialog:
-        code = dialog_code("otp-run — test", "Test: enter any 6-digit number.", args.timeout)
+        code = dialog_code("otp-run — test", "Test: enter any 6-digit number.",
+                           args.timeout, retry=False)
         print("dialog ok: code received" if code else "dialog: no code (cancelled/timeout)")
         return 0 if code else 1
 
