@@ -12,8 +12,14 @@ terminal. That includes Hex's "Proceed? [Yn]", the first-publish key password,
 and npm's browser login. When the command's last output line is an OTP prompt,
 `otp-run` gets a code and types it in.
 
+**Requirements:** Python 3, standard library only — no third-party packages;
+`python3` must be on your PATH. `make install` installs it alongside the
+shell scripts.
+
 The code is never printed: the terminal's echo of it is replaced with
-`******`. The exit status is the command's own.
+`******`. Echo suppression happens on the pty itself, with a holdback buffer
+as fallback, so a code echoed in split chunks is still masked. The exit
+status is the command's own.
 
 ## Where the code comes from
 
@@ -27,13 +33,18 @@ The first source that yields 6–8 digits wins:
    digits.
 4. If you cancel the dialog, type the code in the terminal yourself. Without
    a terminal (CI, agents), `otp-run` interrupts the command instead of
-   hanging.
+   hanging: when stdin is at EOF and the child produces no output for
+   `--idle-timeout` seconds, it sends `^C` (`--idle-timeout` defaults to 600
+   without a tty; `0` disables it; it is disabled with a tty).
 
 Code commands are only used for the first prompt. If the registry rejects a
 code, the retry always goes to the dialog. `otp-run` stops after 3 codes.
 
 Prompt detection: the unterminated last output line must match one of the
-following (case-insensitive). Override them with `--prompt REGEX` (repeatable).
+following (case-insensitive). Override them with `--prompt REGEX` (repeatable);
+a regex that can match an empty string is rejected at startup. Codes are
+validated as ASCII digits only (`[0-9]{6,8}`), after stripping ANSI sequences
+and whitespace.
 - `enter otp:` (npm)
 - `one-time password|passcode|code …:` (npm, generic)
 - `two-factor [authentication] code …:` (Hex)
@@ -67,6 +78,16 @@ above. Ranked by how much of a second factor survives:
 
 `HEX_OTP=<code>` is also accepted by Hex 2.6+ (hexpm/hex#1326). It's useful
 when a code is already in hand and no pty is wanted.
+
+## Trust
+
+Code commands (`--otp-cmd`, `$OTP_RUN_CMD`, `$OTP_RUN_CMD_NPM`,
+`$OTP_RUN_CMD_HEX`) are run through the shell (`shell=True`) with your full
+privileges — pipes such as `security find-generic-password … | oathtool …`
+are the point. That means anything that can set those variables (or pass
+`--otp-cmd`) can execute arbitrary code as you. Give them the same trust as
+your shell rc: set them only from config you control, never from untrusted
+input.
 
 ## Tests
 

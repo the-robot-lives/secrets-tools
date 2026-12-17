@@ -1,5 +1,9 @@
 # Changelog — utilities/k8/secret-utils
 
+## 2026-12-18
+
+- fix: `otp-run` — robot-review findings on #10: split-echo masking (pty ECHO cleared around the code write, holdback buffer fallback so a code split across pty reads is still masked, stdout+stderr test), no-tty hang guard (`--idle-timeout SECONDS`, default 600 without a tty / 0 disables, `^C` on child silence at stdin EOF and after max attempts), all pty-master writes guarded against a dead child, osascript title/message passed via argv (`on run argv` — no AppleScript escaping) with OSError fallback to manual entry, code validation strips ANSI + all whitespace and is ASCII-only (`[0-9]{6,8}`), empty-matching `--prompt` rejected at startup, `--test-dialog` shows the dialog once (`retry` flag), `docs/otp-run.md` Trust note (shell=True semantics of `OTP_RUN_CMD*`) + python3-stdlib dependency note in docs/Makefile
+
 ## 2026-12-17
 
 - feat: `otp-run` — pty wrapper that answers OTP prompts for `mix hex.publish` / `npm publish` via a macOS dialog (phase 1) or a code command hook (`--otp-cmd`, `OTP_RUN_CMD[_NPM|_HEX]`, phase 2); code masked in output; `docs/otp-run.md` + `tests/test_otp_run.sh`
