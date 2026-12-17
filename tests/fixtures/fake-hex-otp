@@ -1,0 +1,7 @@
+#!/bin/bash
+# Mirrors Hex 2.7: the retry prompt follows the rejected code on the SAME line
+# (echo is off, so the Enter is not echoed and no newline precedes it).
+printf 'Publishing package...\n'
+read -r -p "Enter OTP code: " c
+if [ "$c" != "654321" ]; then read -r -p "Invalid OTP code. Please try again: " c; fi
+[ "$c" = "654321" ] && echo "published" || exit 4

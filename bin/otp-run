@@ -194,6 +194,13 @@ class Runner:
         if "\n" in text:
             self.tail = text.rsplit("\n", 1)[1]
             self.armed = True
+        elif not self.armed and text.strip():
+            # First output after an answer. Echo is off while the code is sent,
+            # so the Enter isn't echoed and a retry prompt ("Invalid OTP code.
+            # Please try again:") can follow on the SAME line. Re-arm on any new
+            # output and look only at what arrived after the answer.
+            self.tail = text
+            self.armed = True
         else:
             self.tail += text
         self.tail = self.tail[-400:]
