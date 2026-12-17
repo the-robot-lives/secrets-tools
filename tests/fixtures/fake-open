@@ -1,0 +1,2 @@
+#!/bin/bash
+echo "$1" >> "$OTP_TEST_OPEN_LOG"

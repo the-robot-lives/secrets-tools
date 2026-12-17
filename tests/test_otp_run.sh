@@ -62,6 +62,16 @@ out=$("$OTP" --no-dialog --idle-timeout 20 --otp-cmd 'echo 111111' -- $F/fake-he
 dur=$(( $(date +%s) - start ))
 check "same-line retry prompt detected at once (hex 2.7)" '[ $rc -ne 0 ] && [ $dur -lt 10 ] && grep -q "no code and no terminal" <<<"$out" && ! grep -q "no output for" <<<"$out"'
 
+# npm web auth: the login URL is opened once, and the idle allowance grows to
+# WEB_AUTH_WAIT so a silent wait for browser approval isn't interrupted.
+olog=$(mktemp)
+out=$(OTP_TEST_OPEN_LOG=$olog OTP_RUN_OPENER=$F/fake-open "$OTP" --no-dialog --idle-timeout 1 -- $F/fake-npm-webauth </dev/null 2>&1); rc=$?
+check "npm web auth: URL opened once, idle extended, publish completes" '[ $rc -eq 0 ] && grep -q "fake-pkg@1.0.0" <<<"$out" && [ "$(cat $olog)" = "https://www.npmjs.com/auth/cli/0f1e2d3c-aaaa-bbbb-cccc-1234567890ab" ]'
+: > "$olog"
+out=$(OTP_TEST_OPEN_LOG=$olog OTP_RUN_OPENER=$F/fake-open FAKE_WEBAUTH_WAIT=0 "$OTP" --no-dialog --no-open -- $F/fake-npm-webauth </dev/null 2>&1); rc=$?
+check "npm web auth --no-open: URL printed, nothing opened" '[ $rc -eq 0 ] && [ ! -s "$olog" ] && grep -q "browser login needed" <<<"$out"'
+rm -f "$olog"
+
 # Dialog script returns the submitted text (regression: reading `result` after
 # an `if` raised -2753, so every submitted code was dropped). The dialog call is
 # swapped for a literal reply record, so no window opens. macOS only.
@@ -88,8 +98,10 @@ PY2
   check "real dialog script builds + compiles" 'grep -q "giving up after 42" <<<"$real" && osacompile -o /tmp/otp-run-dialog-$$.scpt -e "$real" 2>/dev/null'
   rm -f /tmp/otp-run-dialog-$$.scpt
   out=$(osascript -e "$(dialog_script '{gave up:false, text returned:"111222", button returned:"Submit"}')" t m 2>&1)
-  check "dialog script returns submitted text" '[ "$out" = 111222 ]'
+  want=$(printf 'Submit\tfalse\t111222')
+  check "dialog script returns button, gave-up and text" '[ "$out" = "$want" ]'
   out=$(osascript -e "$(dialog_script '{gave up:true, text returned:"", button returned:""}')" t m 2>&1)
-  check "dialog script returns empty on give-up" '[ -z "$out" ]'
+  want=$(printf '\ttrue\t')
+  check "dialog script reports give-up" '[ "$out" = "$want" ]'
 fi
 exit $fail
