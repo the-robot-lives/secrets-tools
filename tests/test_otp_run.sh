@@ -40,6 +40,23 @@ check "split echo: answered + masked in stdout and stderr" '[ $rc -eq 0 ] && gre
 out=$(OTP_RUN_CMD='echo 123456' "$OTP" --no-dialog --idle-timeout 2 -- $F/fake-hang </dev/null 2>&1); rc=$?
 check "idle timeout: silent child interrupted, no hang" '[ $rc -ne 0 ] && grep -q interrupting <<<"$out"'
 
+# Regression (idle clock vs the answer hand-off): answering blocks inside
+# answer() for as long as the code command / dialog takes, and the idle clock
+# must not count that block as child silence. Old code reset nothing, so the
+# instant answer() returned, the idle timer (already expired) fired and killed
+# a run that had just been answered.
+start=$(date +%s)
+out=$(OTP_RUN_CMD='sleep 4; echo 123456' "$OTP" --no-dialog --idle-timeout 2 -- $F/fake-npm </dev/null 2>&1); rc=$?
+dur=$(( $(date +%s) - start ))
+check "long code hand-off resets the idle clock (no instant idle kill)" '[ $rc -eq 0 ] && grep -q "ok len=6" <<<"$out" && ! grep -q "no output for" <<<"$out" && [ $dur -lt 20 ]'
+
+# No code available at all (no code command, --no-dialog) and no terminal:
+# answer() must interrupt at once, well before the idle timeout.
+start=$(date +%s)
+out=$("$OTP" --no-dialog --idle-timeout 20 -- $F/fake-npm </dev/null 2>&1); rc=$?
+dur=$(( $(date +%s) - start ))
+check "no code + no tty interrupts at once" '[ $rc -ne 0 ] && [ $dur -lt 10 ] && grep -q "no code and no terminal" <<<"$out"'
+
 # A --prompt regex that matches the empty string is rejected at startup.
 "$OTP" --prompt '.*' -- true 2>/dev/null; check "empty-matching --prompt rejected (exit 2)" '[ $? -eq 2 ]'
 out=$(OTP_RUN_CMD='echo 123456' "$OTP" --no-dialog --prompt 'Enter OTP:?' -- $F/fake-npm </dev/null 2>&1); rc=$?
