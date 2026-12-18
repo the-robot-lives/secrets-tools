@@ -453,6 +453,12 @@ class Runner:
                     prompt = self.feed(data)
                     if prompt is not None:
                         self.answer(master, prompt, is_tty, stdin_fd, old_attrs)
+                        # answer() blocks for as long as the hand-off takes
+                        # (dialog up to --timeout, code commands up to 60s
+                        # each). That is not child silence: restart the idle
+                        # clock so the timer can't fire the instant answer()
+                        # returns and kill a run that was just answered.
+                        last_output = time.monotonic()
                 if stdin_open and stdin_fd in r:
                     data = os.read(stdin_fd, 1024)
                     if data:
