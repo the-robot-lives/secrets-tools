@@ -2,6 +2,7 @@
 
 ## 2026-12-18
 
+- fix(otp-run): restart the idle clock after the answer hand-off — `last_output` kept counting across the blocking `answer()` (dialog up to `--timeout`, code commands up to 60s each), so the idle timer fired the instant an answer returned and killed a just-answered background publish; now reset after `answer()`, plus tests for the slow hand-off and the no-code + no-tty instant interrupt (#23) → stage (#24)
 - feat(otp-run): npm web-auth in one step — login URL opened in the browser, notification, 15-min idle allowance while approval is pending, `--no-open`; `--debug` / `OTP_RUN_DEBUG=1` hand-off tracing with a confirmation dialog (#20); publishing runbook in docs/otp-run.md (#21)
 - fix(otp-run): Hex 2.7's same-line `Invalid OTP code. Please try again:` retry prompt is now detected (re-arm on first output after an answer; was missed until the idle timeout); fixture `fake-hex-otp` (#18) → stage (#19)
 - fix(otp-run): dialog dropped every submitted code — AppleScript `result` is undefined after an `if` (-2753); reply now stored in a variable, script built by `dialog_script()` with literal-record + compile tests (#16) → stage (#17)
